@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Мои деньги">
+<meta name="robots" content="noindex">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Мои деньги</title>
+<style>
+:root{--bg:#f2f3f5;--card:#fff;--tx:#14171a;--mut:#6b7280;--ac:#0f766e;--ok:#15803d;--bad:#b91c1c;--ln:#e5e7eb}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1113;--card:#1a1f22;--tx:#f3f4f6;--mut:#9ca3af;--ac:#14948a;--ok:#4ade80;--bad:#f87171;--ln:#2c3337}}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font:16px/1.4 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--tx);padding:calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 96px)}
+main{max-width:520px;margin:auto}
+h1{font-size:26px;margin-bottom:12px}h2{font-size:15px;color:var(--mut);margin:20px 0 8px}
+.card{background:var(--card);border-radius:14px;padding:14px;margin-bottom:10px}
+.row{display:flex;justify-content:space-between;gap:10px;align-items:center}
+.row>span:first-child{min-width:0;overflow-wrap:anywhere}
+.mut{color:var(--mut);font-size:13px}.ok{color:var(--ok)}.bad{color:var(--bad)}b.big{font-size:22px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.bar{height:6px;background:var(--ln);border-radius:3px;margin:8px 0 4px;overflow:hidden}.bar i{display:block;height:100%;background:var(--ac)}
+button,input,select{font:inherit;color:inherit;border-radius:12px;border:1px solid var(--ln);background:var(--card);padding:12px;width:100%}
+button{cursor:pointer;font-weight:600}
+.pri{background:var(--ac);border-color:var(--ac);color:#fff}
+.sm{width:auto;padding:6px 10px;font-size:13px;flex:none}
+.line{padding:10px 0;border-top:1px solid var(--ln)}
+.acts{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+label{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--card);border-top:1px solid var(--ln);padding:6px 8px calc(env(safe-area-inset-bottom) + 6px)}
+nav button{border:0;background:none;color:var(--mut)}nav button.on{color:var(--ac)}
+dialog{width:min(520px,100%);max-width:100%;margin:auto auto 0;border:0;border-radius:18px 18px 0 0;background:var(--bg);color:var(--tx);padding:18px 16px calc(env(safe-area-inset-bottom) + 18px);max-height:92vh}
+dialog::backdrop{background:#0008}
+body.hide>*{visibility:hidden}
+.err{color:var(--bad);margin:8px 0;min-height:1.4em}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<nav id="nav" hidden></nav>
+<dialog id="dlg"></dialog>
+<script>
+'use strict';
+const KEY='mymoney.v1', $=s=>document.querySelector(s), app=$('#app'), nav=$('#nav'), dlg=$('#dlg');
+let dk=null, db=null, tab='debts', open={}, hiddenAt=0;
+
+const enc=new TextEncoder(), dec=new TextDecoder();
+const b64=b=>{let s='';new Uint8Array(b).forEach(x=>s+=String.fromCharCode(x));return btoa(s)};
+const un=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const rnd=n=>crypto.getRandomValues(new Uint8Array(n));
+const uid=()=>b64(rnd(9));
+const aes=async(k,data)=>{const iv=rnd(12);return{iv:b64(iv),ct:b64(await crypto.subtle.encrypt({name:'AES-GCM',iv},k,data))}};
+const unaes=(k,o)=>crypto.subtle.decrypt({name:'AES-GCM',iv:un(o.iv)},k,un(o.ct));
+const imp=raw=>crypto.subtle.importKey('raw',raw,'AES-GCM',true,['encrypt','decrypt']);
+async function passKey(p,salt){
+  const base=await crypto.subtle.importKey('raw',enc.encode(p),'PBKDF2',false,['deriveKey']);
+  return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:600000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+}
+const load=()=>{try{return JSON.parse(localStorage.getItem(KEY))}catch(e){return null}};
+const store=v=>localStorage.setItem(KEY,JSON.stringify(v));
+let queue=Promise.resolve();
+function save(){
+  return queue=queue.then(async()=>{
+    if(!dk)return;
+    const data=await aes(dk,enc.encode(JSON.stringify(db)));
+    const v=load();v.data=data;store(v);
+  }).catch(e=>alert('Не удалось сохранить: '+e.message));
+}
+async function setPass(p){const salt=rnd(16);return{salt:b64(salt),...await aes(await passKey(p,salt),await crypto.subtle.exportKey('raw',dk))}}
+async function openData(raw){
+  const k=await imp(raw), v=load();
+  db=JSON.parse(dec.decode(await unaes(k,v.data)));dk=k;render();
+}
+async function prf(id,salt){
+  const c=await navigator.credentials.get({publicKey:{challenge:rnd(32),allowCredentials:[{type:'public-key',id:un(id)}],userVerification:'required',extensions:{prf:{eval:{first:un(salt)}}}}});
+  const r=c.getClientExtensionResults().prf?.results?.first;
+  if(!r)throw new Error('Этот телефон не поддерживает вход по Face ID в таком приложении. Пользуйтесь паролем.');
+  return imp(r);
+}
+async function faceLogin(){
+  const f=load().face;
+  try{await openData(await unaes(await prf(f.id,f.salt),f))}
+  catch(e){$('#err').textContent='Face ID не сработал. Введи пароль.'}
+}
+async function faceSetup(){
+  try{
+    const c=await navigator.credentials.create({publicKey:{challenge:rnd(32),rp:{name:'Мои деньги'},user:{id:rnd(16),name:'Мои деньги',displayName:'Мои деньги'},pubKeyCredParams:[{type:'public-key',alg:-7},{type:'public-key',alg:-257}],authenticatorSelection:{authenticatorAttachment:'platform',residentKey:'preferred',userVerification:'required'},extensions:{prf:{}}}});
+    const id=b64(c.rawId), salt=b64(rnd(32));
+    form('Ещё одно подтверждение',[],async()=>{
+      const k=await prf(id,salt), v=load();
+      v.face={id,salt,...await aes(k,await crypto.subtle.exportKey('raw',dk))};store(v);render();alert('Face ID включён');
+    },'Подтвердить Face ID');
+  }catch(e){alert('Не получилось включить Face ID: '+e.message)}
+}
+function lock(){dk=null;db=null;open={};dlg.close();dlg.innerHTML='';render()}
+
+/* ---------- вход ---------- */
+function gate(){
+  nav.hidden=true;const v=load();
+  const ios=/iPhone|iPad/.test(navigator.userAgent)&&!navigator.standalone;
+  app.innerHTML=`<h1>Мои деньги</h1>
+  ${ios?'<div class="card bad">Сначала добавь на экран «Домой»: Поделиться → «На экран Домой». И открывай только значком: у Safari и значка данные раздельные.</div>':''}
+  <div class="card">
+  ${v?`${v.face?'<button class="pri" id="face">Войти по Face ID</button>':''}<label>Пароль</label><input type="password" id="p1" autocomplete="off"><div class="err" id="err"></div><button class="${v.face?'':'pri'}" id="go">Войти</button>`
+  :`<p>Придумай пароль (от 6 знаков). Восстановить его нельзя, запомни.</p><label>Пароль</label><input type="password" id="p1" autocomplete="new-password"><label>Ещё раз</label><input type="password" id="p2" autocomplete="new-password"><div class="err" id="err"></div><button class="pri" id="go">Создать</button><div class="acts"><button id="restore">Восстановить из копии</button></div>`}
+  </div>`;
+  const err=t=>$('#err').textContent=t;
+  if(v?.face)$('#face').onclick=faceLogin;
+  if(!v)$('#restore').onclick=restore;
+  $('#go').onclick=async()=>{
+    const p=$('#p1').value;
+    if(!v){
+      if(p.length<6)return err('Минимум 6 знаков');
+      if(p!==$('#p2').value)return err('Пароли не совпали');
+      $('#go').disabled=true;
+      dk=await imp(rnd(32));db={debts:[],incomes:[],expenses:[]};
+      store({pass:await setPass(p)});await save();
+      navigator.storage?.persist?.();render();
+    }else{
+      err('Проверяю…');
+      try{await openData(await unaes(await passKey(p,un(v.pass.salt)),v.pass))}catch(e){err('Неверный пароль')}
+    }
+  };
+  $('#p1').onkeydown=e=>{if(e.key==='Enter')$('#go').click()};
+}
+function restore(){
+  const i=document.createElement('input');i.type='file';
+  i.onchange=async()=>{
+    try{
+      const v=JSON.parse(await i.files[0].text());
+      if(!v.pass||!v.data)throw 0;
+      delete v.face;store(v);render();alert('Копия загружена. Войди с паролем от этой копии.');
+    }catch(e){alert('Это не файл копии')}
+  };
+  i.click();
+}
+
+/* ---------- общие ---------- */
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money=n=>(Math.round(n*100)/100).toLocaleString('ru-RU')+' ₽';
+const num=s=>{const n=Number(String(s).replace(/\s/g,'').replace(',','.'));return Number.isFinite(n)?Math.round(n*100)/100:NaN};
+const today=()=>{const d=new Date();return new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10)};
+const day=s=>s?s.split('-').reverse().join('.'):'';
+const sum=(a,f)=>Math.round(a.reduce((s,x)=>s+(f(x)||0),0)*100)/100;
+const find=(a,id)=>a.find(x=>x.id===id);
+const drop=(a,id)=>{const i=a.findIndex(x=>x.id===id);if(i>=0)a.splice(i,1)};
+
+/* поля: [имя, подпись, тип, значение, необязательное] */
+function form(title,fields,onOk,okText='Сохранить',onDel){
+  dlg.innerHTML=`<form method="dialog"><h1>${esc(title)}</h1>${fields.map(([n,l,t,val,opt])=>{
+    if(Array.isArray(t))return`<label>${l}</label><select name="${n}">${t.map(([k,x])=>`<option value="${esc(k)}" ${k===val?'selected':''}>${esc(x)}</option>`).join('')}</select>`;
+    return`<label>${l}</label><input name="${n}" type="${t==='date'||t==='password'?t:'text'}" ${t==='money'?'inputmode="decimal"':''} value="${esc(val)}" autocomplete="off" data-t="${t}" ${opt?'data-opt':''}>`}).join('')}
+    <div class="err"></div><button class="pri">${okText}</button>
+    <div class="acts">${onDel?'<button type="button" id="del" class="bad">Удалить</button>':''}<button type="button" id="no">Отмена</button></div></form>`;
+  dlg.querySelector('#no').onclick=()=>dlg.close();
+  if(onDel)dlg.querySelector('#del').onclick=async()=>{if(confirm('Удалить запись?')){onDel();dlg.close();await save();render()}};
+  dlg.querySelector('form').onsubmit=async e=>{
+    e.preventDefault();const o={},er=dlg.querySelector('.err');
+    for(const el of e.target.querySelectorAll('input,select')){
+      let v=el.value.trim();
+      if(el.dataset.t==='money'){
+        if(v===''&&'opt'in el.dataset)v=null;
+        else{v=num(v);if(!(v>0))return er.textContent='Введи сумму больше нуля'}
+      }else if(v===''&&el.dataset.t&&!('opt'in el.dataset))return er.textContent='Заполни все поля';
+      o[el.name]=v;
+    }
+    try{dlg.close();await onOk(o);if(dk){await save();render()}}catch(x){alert(x.message)}
+  };
+  dlg.showModal();
+}
+
+/* ---------- долги ---------- */
+const total=d=>sum([d,...d.ops.filter(o=>o.type==='add')],x=>x.amount);
+const paid=d=>sum(d.ops.filter(o=>o.type==='pay'),x=>x.amount);
+const left=d=>Math.round((total(d)-paid(d))*100)/100;
+
+function debtForm(d,dir){
+  form(d?'Изменить долг':'Новый долг',[
+    ['dir','Кто кому',[['me','Мне должны'],['i','Я должен']],d?.dir||dir],
+    ['person','Имя','text',d?.person||''],['amount','Сумма','money',d?.amount||''],
+    ['date','Когда взят','date',d?.date||today()],['due','Вернуть до (не обязательно)','date',d?.due||'',true],
+    ['note','Заметка','text',d?.note||'',true]],
+    o=>{d?Object.assign(d,o):db.debts.push({id:uid(),ops:[],...o})},'Сохранить',
+    d&&(()=>drop(db.debts,d.id)));
+}
+function opForm(d,type,op){
+  const pay=type==='pay', f=[['amount','Сумма','money',op?.amount||(''),false],['date','Дата','date',op?.date||today()],['note','Заметка','text',op?.note||'',true]];
+  if(pay&&!op){
+    if(d.dir==='me')f.push(['link','Записать в поступления?',[['yes','Да, это пришедшие деньги'],['','Нет']],'yes']);
+    else if(db.incomes.length)f.push(['link','Из какого поступления отдал?',[['','Не указывать'],...db.incomes.slice().reverse().map(i=>[i.id,`${i.source} ${day(i.date)}, свободно ${money(free(i))}`])],'']);
+  }
+  form(pay?(d.dir==='me'?'Мне вернули часть':'Я отдал часть'):'Добавить к долгу',f,o=>{
+    const {link,...x}=o;
+    if(pay&&x.amount>left(d)+(op?.amount||0))throw new Error('Это больше остатка долга: '+money(left(d)+(op?.amount||0)));
+    if(op){
+      Object.assign(op,x);
+      for(const i of db.incomes){if(i.opId===op.id){i.amount=x.amount;i.date=x.date}for(const t of i.items)if(t.opId===op.id){t.fact=x.amount;t.date=x.date}}
+      return;
+    }
+    const n={id:uid(),type,...x};d.ops.push(n);
+    if(link==='yes')db.incomes.push({id:uid(),opId:n.id,source:'Возврат долга: '+d.person,amount:x.amount,date:x.date,items:[]});
+    else if(link)find(db.incomes,link).items.push({id:uid(),opId:n.id,title:'Долг: '+d.person,plan:x.amount,fact:x.amount,date:x.date});
+  },'Сохранить',op&&(()=>{drop(d.ops,op.id);unlink(op.id)}));
+}
+function unlink(opId){
+  db.incomes=db.incomes.filter(i=>!(i.opId===opId&&!i.items.length));
+  db.incomes.forEach(i=>i.items=i.items.filter(t=>t.opId!==opId));
+}
+function debtCard(d){
+  const l=left(d), pct=Math.min(100,paid(d)/total(d)*100), late=l>0&&d.due&&d.due<today();
+  return`<div class="card"><div class="row" data-a="toggle" data-id="${d.id}"><span><b>${esc(d.person)}</b><div class="mut ${late?'bad':''}">${l<=0?'Закрыт':d.due?(late?'Просрочен, срок был ':'до ')+day(d.due):'с '+day(d.date)}</div></span><b class="${d.dir==='me'?'ok':'bad'}">${money(l)}</b></div>
+  <div class="bar"><i style="width:${pct}%"></i></div><div class="mut">отдано ${money(paid(d))} из ${money(total(d))}</div>
+  ${open[d.id]?`${d.note?`<p class="mut">${esc(d.note)}</p>`:''}
+  ${d.ops.map(o=>`<div class="line row" data-a="op" data-id="${d.id}" data-sub="${o.id}"><span>${day(o.date)} <span class="mut">${esc(o.note)}</span></span><span>${o.type==='pay'?'отдано':'ещё взято'} ${money(o.amount)}</span></div>`).join('')}
+  <div class="acts">${l>0?`<button class="sm pri" data-a="pay" data-id="${d.id}">Частичный возврат</button>`:''}<button class="sm" data-a="add" data-id="${d.id}">Добавить к долгу</button><button class="sm" data-a="edit" data-id="${d.id}">Изменить</button></div>`:''}</div>`;
+}
+function debtsView(){
+  const act=db.debts.filter(d=>left(d)>0), done=db.debts.filter(d=>left(d)<=0);
+  const part=(dir,t)=>{const a=act.filter(d=>d.dir===dir);return`<h2>${t}</h2>${a.map(debtCard).join('')||'<div class="mut">Пусто</div>'}<button data-a="newdebt" data-id="${dir}">+ Записать</button>`};
+  return`<h1>Долги</h1><div class="grid"><div class="card"><div class="mut">Мне должны</div><b class="big ok">${money(sum(act.filter(d=>d.dir==='me'),left))}</b></div><div class="card"><div class="mut">Я должен</div><b class="big bad">${money(sum(act.filter(d=>d.dir==='i'),left))}</b></div></div>
+  ${part('me','Мне должны')}${part('i','Я должен')}${done.length?`<h2>Закрытые</h2>${done.map(debtCard).join('')}`:''}`;
+}
+
+/* ---------- поступления и траты ---------- */
+const spent=i=>sum(i.items,t=>t.fact);
+const planned=i=>sum(i.items,t=>t.fact==null?t.plan:0);
+const free=i=>Math.round((i.amount-spent(i)-planned(i))*100)/100;
+
+const linked=()=>alert('Эта запись связана с долгом. Измени или удали её во вкладке «Долги».');
+function incomeForm(i){
+  if(i?.opId)return linked();
+  form(i?'Изменить поступление':'Пришли деньги',[['source','Откуда','text',i?.source||''],['amount','Сумма','money',i?.amount||''],['date','Дата','date',i?.date||today()]],
+    o=>{if(i)Object.assign(i,o);else{const n={id:uid(),items:[],...o};db.incomes.push(n);open[n.id]=true}},'Сохранить',i&&(()=>drop(db.incomes,i.id)));
+}
+function itemForm(i,t){
+  if(t?.opId)return linked();
+  form(t?'Трата':'Новая трата из суммы',[['title','На что','text',t?.title||''],['plan','Планирую потратить','money',t?.plan??'',true],['fact','Потратил фактически (если уже)','money',t?.fact??'',true],['date','Дата','date',t?.date||today()]],
+    o=>{if(o.plan==null&&o.fact==null)throw new Error('Укажи плановую или фактическую сумму');t?Object.assign(t,o):i.items.push({id:uid(),...o})},'Сохранить',t&&(()=>drop(i.items,t.id)));
+}
+function expForm(x){
+  form(x?'Трата':'Быстрая трата',[['title','На что','text',x?.title||''],['amount','Сумма','money',x?.amount||''],['date','Дата','date',x?.date||today()]],
+    o=>{x?Object.assign(x,o):db.expenses.push({id:uid(),...o})},'Сохранить',x&&(()=>drop(db.expenses,x.id)));
+}
+function incomeCard(i){
+  const f=free(i);
+  return`<div class="card"><div class="row" data-a="toggle" data-id="${i.id}"><span><b>${esc(i.source)}</b><div class="mut">${day(i.date)} · пришло ${money(i.amount)}</div></span><span style="text-align:right"><b class="${f<0?'bad':''}">${money(f)}</b><div class="mut">свободно</div></span></div>
+  <div class="bar"><i style="width:${Math.min(100,spent(i)/i.amount*100)}%"></i></div><div class="mut">потрачено ${money(spent(i))} · ещё в плане ${money(planned(i))}</div>
+  ${open[i.id]?`${i.items.map(t=>{const diff=t.fact!=null&&t.plan!=null?Math.round((t.plan-t.fact)*100)/100:0;return`<div class="line row" data-a="item" data-id="${i.id}" data-sub="${t.id}"><span>${t.fact!=null?'✅':'🕒'} ${esc(t.title)}<div class="mut">план ${t.plan!=null?money(t.plan):'—'} · факт ${t.fact!=null?money(t.fact):'—'}</div></span>${diff?`<span class="${diff>0?'ok':'bad'}">${diff>0?'экономия ':'перерасход '}${money(Math.abs(diff))}</span>`:''}</div>`}).join('')}
+  <div class="acts"><button class="sm pri" data-a="newitem" data-id="${i.id}">+ Трата</button><button class="sm" data-a="editinc" data-id="${i.id}">Изменить</button></div>`:''}</div>`;
+}
+function moneyView(){
+  const m=today().slice(0,7), all=[...db.expenses.map(x=>[x.date,x.amount]),...db.incomes.flatMap(i=>i.items.filter(t=>t.fact!=null).map(t=>[t.date,t.fact]))];
+  const byDate=a=>a.slice().sort((x,y)=>y.date.localeCompare(x.date));
+  return`<h1>Деньги</h1><div class="grid"><div class="card"><div class="mut">Свободно из поступлений</div><b class="big">${money(sum(db.incomes,free))}</b></div><div class="card"><div class="mut">Потрачено в этом месяце</div><b class="big">${money(sum(all.filter(a=>a[0].startsWith(m)),a=>a[1]))}</b></div></div>
+  <div class="grid"><button class="pri" data-a="newinc">+ Пришли деньги</button><button data-a="newexp">+ Быстрая трата</button></div>
+  <h2>Поступления</h2>${byDate(db.incomes).map(incomeCard).join('')||'<div class="mut">Пусто</div>'}
+  <h2>Траты вне поступлений</h2>${db.expenses.length?`<div class="card">${byDate(db.expenses).map(x=>`<div class="line row" data-a="exp" data-id="${x.id}"><span>${esc(x.title)}<div class="mut">${day(x.date)}</div></span><b>${money(x.amount)}</b></div>`).join('')}</div>`:'<div class="mut">Пусто</div>'}`;
+}
+
+/* ---------- настройки ---------- */
+function settingsView(){
+  const f=load().face;
+  return`<h1>Настройки</h1><div class="card"><div class="acts"><button data-a="face">${f?'Выключить Face ID':'Включить Face ID'}</button><button data-a="pass">Сменить пароль</button><button data-a="imp">Загрузить записи</button><button data-a="backup" class="pri">Сохранить копию</button><button data-a="lock">Заблокировать</button></div></div>
+  <p class="mut">Копия зашифрована твоим паролем. Делай её раз в неделю и клади в «Файлы»: если удалить значок или потерять телефон, без копии записи пропадут.</p>`;
+}
+async function backup(){
+  await queue;const v=load();delete v.face;
+  const file=new File([JSON.stringify(v)],`dengi-kopiya-${today()}.json`,{type:'application/json'});
+  if(navigator.canShare?.({files:[file]})){try{await navigator.share({files:[file]})}catch(e){}return}
+  const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=file.name;a.click();
+}
+
+/* ---------- загрузка записей из файла ---------- */
+function importDebts(){
+  const i=document.createElement('input');i.type='file';i.id='imp';i.hidden=true;
+  i.onchange=async()=>{
+    try{
+      const list=JSON.parse(await i.files[0].text()).debts;
+      const good=d=>d&&typeof d.id==='string'&&/^[\w-]+$/.test(d.id)&&['me','i'].includes(d.dir)&&d.person&&d.amount>0&&/^\d{4}-\d\d-\d\d$/.test(d.date);
+      if(!Array.isArray(list)||!list.every(good))throw 0;
+      if(!dk)return alert('Приложение заблокировалось. Войди и выбери файл ещё раз.');
+      const add=list.filter(d=>!find(db.debts,d.id));
+      add.forEach(d=>db.debts.push({id:d.id,dir:d.dir,person:String(d.person),amount:d.amount,date:d.date,due:'',note:String(d.note||''),ops:[]}));
+      await save();tab='debts';render();alert('Добавлено записей: '+add.length);
+    }catch(e){alert('Это не файл с записями')}
+  };
+  document.body.querySelector('#imp')?.remove();document.body.append(i);i.click();
+}
+
+/* ---------- отрисовка и нажатия ---------- */
+function render(){
+  if(!dk)return gate();
+  app.innerHTML=({debts:debtsView,money:moneyView,set:settingsView})[tab]();
+  nav.hidden=false;
+  nav.innerHTML=[['debts','Долги'],['money','Деньги'],['set','Настройки']].map(([k,t])=>`<button data-a="tab" data-id="${k}" class="${tab===k?'on':''}">${t}</button>`).join('');
+}
+document.addEventListener('click',e=>{
+  const el=e.target.closest('[data-a]');if(!el||!dk)return;
+  const {a,id,sub}=el.dataset, d=find(db.debts,id), i=find(db.incomes,id);
+  ({
+    tab:()=>{tab=id;render();scrollTo(0,0)},
+    toggle:()=>{open[id]=!open[id];render()},
+    newdebt:()=>debtForm(null,id), edit:()=>debtForm(d),
+    pay:()=>opForm(d,'pay'), add:()=>opForm(d,'add'),
+    op:()=>{const o=find(d.ops,sub);opForm(d,o.type,o)},
+    newinc:()=>incomeForm(), editinc:()=>incomeForm(i),
+    newitem:()=>itemForm(i), item:()=>itemForm(i,find(i.items,sub)),
+    newexp:()=>expForm(), exp:()=>expForm(find(db.expenses,id)),
+    face:()=>{const v=load();if(v.face){delete v.face;store(v);render()}else faceSetup()},
+    pass:()=>form('Новый пароль',[['p','Пароль (от 6 знаков)','password',''],['q','Ещё раз','password','']],async o=>{
+      if(o.p.length<6||o.p!==o.q)throw new Error('Пароль короче 6 знаков или не совпал');
+      const pass=await setPass(o.p), v=load();v.pass=pass;store(v);alert('Пароль изменён');}),
+    backup, lock, imp:importDebts
+  })[a]?.();
+});
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){hiddenAt=Date.now();document.body.classList.add('hide')}
+  else{if(dk&&Date.now()-hiddenAt>60000)lock();document.body.classList.remove('hide')}
+});
+if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+render();
+</script>
+</body>
+</html>
